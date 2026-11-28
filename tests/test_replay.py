@@ -169,7 +169,8 @@ class CatalogueAuthenticationTests(unittest.TestCase):
         ):
             lessons = _fetch_lessons_with_auth(session, "86161")
         self.assertEqual(session.get.call_count, 2)
-        session.headers.update.assert_called_once_with({"Authorization": "Bearer expired-token"})
+        session.headers.update.assert_any_call({"Authorization": "Bearer expired-token"})
+        session.headers.update.assert_any_call({"Authorization": "Bearer fresh-token"})
         refresh.assert_called_once_with("student", "password")
         self.assertEqual(lessons[0].sub_id, "1989000")
         self.assertEqual(lessons[0].video_url, VIDEO_URL)

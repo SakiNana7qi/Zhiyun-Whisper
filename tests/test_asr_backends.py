@@ -165,6 +165,7 @@ class AsrCommandTests(unittest.TestCase):
                 self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp,
                 patch("main._get_session"),
                 patch("src.crawler.fetch_lessons", return_value=[Lesson("1", "Lecture", "https://example.invalid/video.mp4")]),
+                patch("src.crawler.resolve_replay_url", return_value="https://example.invalid/video.mp4"),
                 patch("src.crawler.download_audio", return_value="audio.wav"),
                 patch("src.transcriber.transcribe_local", return_value=[]) as local,
                 patch("src.transcriber.transcribe_api", return_value=[]) as api,

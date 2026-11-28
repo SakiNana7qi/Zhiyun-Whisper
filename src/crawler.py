@@ -6,12 +6,15 @@ then downloads audio via ffmpeg.
 """
 
 import json
+import base64
+import hashlib
 import os
 import re
 import subprocess
 import shutil
+import time
 from dataclasses import dataclass
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, parse_qsl, urlencode, urlunparse
 
 import requests
 
@@ -128,6 +131,70 @@ def fetch_lessons(session: requests.Session, course_id: str) -> list[Lesson]:
         lessons.append(Lesson(sub_id=sub_id, title=title, video_url=video_url))
 
     return lessons
+
+
+def _sign_replay_url(url: str, token: str) -> str:
+    """Apply the same per-user playback authentication as the official player."""
+    try:
+        payload = token.split(".")[1]
+        identity = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        user_id, tenant_id = str(identity["sub"]), str(identity["tenant_id"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise CatalogueAuthError("Replay authentication requires a valid classroom token") from None
+    parsed = urlparse(url)
+    timestamp = str(int(time.time()))
+    digest = hashlib.md5((parsed.path + user_id + tenant_id + timestamp).encode()).hexdigest()
+    query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != "t"]
+    query.append(("t", f"{user_id}-{timestamp}-{digest}"))
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def resolve_replay_url(session: requests.Session, course_id: str, lesson: Lesson) -> str | None:
+    """Resolve the selected recording through the authenticated playback API."""
+    from src.auth import GET_SUB_INFO_API
+
+    resp = session.get(
+        GET_SUB_INFO_API, params={"course_id": course_id, "sub_id": lesson.sub_id}, timeout=15,
+    )
+    if resp.status_code in (401, 403):
+        raise CatalogueAuthError("Replay details require authentication")
+    resp.raise_for_status()
+    info = resp.json()
+    if str(info.get("code")) in ("401", "403") or (
+        info.get("code") == 500 and "认证失败" in str(info.get("msg", ""))
+    ):
+        raise CatalogueAuthError("Replay details require authentication")
+    if info.get("code") not in (0, None):
+        raise RuntimeError("Failed to fetch replay details")
+    detail = info.get("data")
+    if not isinstance(detail, dict):
+        return lesson.video_url
+
+    # Prefer the teacher's audio/video rather than student or PPT streams.
+    videos = detail.get("video_list", [])
+    if isinstance(videos, dict):
+        videos = list(videos.values())
+    candidates = []
+    if isinstance(videos, list):
+        candidates.extend(
+            video.get("preview_url") for video in videos
+            if isinstance(video, dict) and str(video.get("type")) == "3"
+        )
+    playback = detail.get("playurl")
+    if isinstance(playback, dict):
+        candidates.append(playback.get("0", playback.get(0)))
+    elif isinstance(playback, list) and playback:
+        candidates.append(playback[0])
+    elif isinstance(playback, str):
+        candidates.append(playback)
+    url = next((value.strip() for value in candidates if isinstance(value, str)
+                and urlparse(value.strip()).scheme in ("http", "https")), None)
+    if not url:
+        return lesson.video_url
+
+    authorization = session.headers.get("Authorization", "")
+    token = authorization.removeprefix("Bearer ").strip()
+    return _sign_replay_url(url, token)
 
 
 def _sanitize_filename(name: str) -> str:

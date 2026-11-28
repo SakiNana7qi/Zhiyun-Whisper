@@ -49,22 +49,22 @@ def _get_session(require_auth: bool = False) -> "requests.Session":
     return session
 
 
-def _fetch_lessons_with_auth(session, course_id: str):
-    """Retry an unauthorized catalogue request with a token, then a fresh login."""
+def _classroom_request_with_auth(session, request):
+    """Retry a classroom request with a token, then a fresh login."""
     from src.auth import refresh_token
-    from src.crawler import CatalogueAuthError, fetch_lessons
+    from src.crawler import CatalogueAuthError
 
     try:
-        return fetch_lessons(session, course_id)
+        return request(session)
     except CatalogueAuthError:
         pass
 
     token = os.getenv("ZJU_TOKEN", "").strip().strip('"')
     if token:
-        click.echo("  Catalogue requires authentication; trying ZJU_TOKEN...")
+        click.echo("  Classroom API requires authentication; trying ZJU_TOKEN...")
         session.headers.update({"Authorization": f"Bearer {token}"})
         try:
-            return fetch_lessons(session, course_id)
+            return request(session)
         except CatalogueAuthError:
             pass
 
@@ -72,18 +72,27 @@ def _fetch_lessons_with_auth(session, course_id: str):
     password = os.getenv("ZJU_PASSWORD", "").strip().strip('"')
     if not username or not password:
         raise click.ClickException(
-            "Course catalogue requires valid authentication. Set ZJU_USERNAME and "
+            "Classroom API requires valid authentication. Set ZJU_USERNAME and "
             "ZJU_PASSWORD in .env for automatic login, or provide a valid ZJU_TOKEN."
         )
 
     click.echo("  Authenticating with ZJU_USERNAME/ZJU_PASSWORD...")
-    session, _ = refresh_token(username, password)
+    authenticated, token = refresh_token(username, password)
+    # Preserve the new credentials for subsequent playback-detail requests.
+    session.headers.update({"Authorization": f"Bearer {token}"})
+    session.cookies.update(authenticated.cookies)
     try:
-        return fetch_lessons(session, course_id)
+        return request(authenticated)
     except CatalogueAuthError as exc:
         raise click.ClickException(
-            "Course catalogue still rejected authentication after login."
+            "Classroom API still rejected authentication after login."
         ) from exc
+
+
+def _fetch_lessons_with_auth(session, course_id: str):
+    from src.crawler import fetch_lessons
+
+    return _classroom_request_with_auth(session, lambda current: fetch_lessons(current, course_id))
 
 
 @click.group()
@@ -129,7 +138,7 @@ def transcribe(
     url: str, mode: str, model: str, language: str, output_dir: str, batch_size: int | None
 ):
     """Transcribe a Zhiyun Classroom lesson from URL."""
-    from src.crawler import parse_url, download_audio
+    from src.crawler import parse_url, download_audio, resolve_replay_url
     from src.transcriber import transcribe_local, transcribe_api
     from src.formatter import save_txt, save_srt
 
@@ -172,6 +181,9 @@ def transcribe(
         click.echo(f"  No sub_id specified, using the latest available lesson")
         target = available[-1]
 
+    target.video_url = _classroom_request_with_auth(
+        session, lambda current: resolve_replay_url(current, course_id, target),
+    )
     if not target.video_url:
         click.echo(f"  Error: Lesson '{target.title}' has no playback URL", err=True)
         sys.exit(1)
